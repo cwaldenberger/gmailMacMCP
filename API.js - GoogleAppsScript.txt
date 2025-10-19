@@ -1,0 +1,316 @@
+/**
+ * Revenue Engine Lite - Apps Script API
+ * Features: Gmail, Calendar, Audit Logging
+ * 
+ * SETUP INSTRUCTIONS:
+ * 1. Create a new Google Sheet
+ * 2. Go to Extensions > Apps Script
+ * 3. Replace Code.gs with this file
+ * 4. Update CALENDAR_EMAIL below with your email
+ * 5. Deploy as Web App (Execute as: Me, Access: Anyone)
+ * 6. Copy the Web App URL to your MCP server config
+ */
+
+// ============================================
+// CONFIGURATION
+// ============================================
+
+// Your Google Calendar email address
+const CALENDAR_EMAIL = 'your-email@example.com';  // REPLACE THIS
+
+// ============================================
+// REQUEST HANDLERS
+// ============================================
+
+function doGet(e) {
+  return handleRequest(e);
+}
+
+function doPost(e) {
+  return handleRequest(e);
+}
+
+function handleRequest(e) {
+  let action, params;
+  
+  try {
+    // Parse request
+    if (e.postData && e.postData.type === 'application/json') {
+      params = JSON.parse(e.postData.contents);
+    } else if (e.postData) {
+      params = e.parameter;
+    } else {
+      params = e.parameter;
+    }
+    
+    action = params.action;
+    
+    if (!action) {
+      auditLog(null, params, {success: false, error: 'No action specified'});
+      return createResponse({error: 'No action specified'}, 400);
+    }
+    
+    // Route to appropriate handler
+    let result;
+    
+    switch(action) {
+      case 'searchGmail':
+        result = searchGmail(params);
+        auditLog(action, params, result);
+        return createResponse(result);
+      
+      case 'getEmailContent':
+        result = getEmailContent(params);
+        auditLog(action, params, result);
+        return createResponse(result);
+      
+      case 'sendEmail':
+        result = sendEmail(params);
+        auditLog(action, params, result);
+        return createResponse(result);
+      
+      case 'getUpcomingMeetings':
+        result = getMeetingsForMCP();
+        auditLog(action, params, result);
+        return createResponse(result);
+      
+      default:
+        const unknownResult = {error: 'Unknown action: ' + action};
+        auditLog(action, params, unknownResult);
+        return createResponse(unknownResult, 400);
+    }
+  } catch (error) {
+    console.error('Error in handleRequest:', error);
+    const errorResult = {error: error.toString(), stack: error.stack};
+    auditLog(action, params, errorResult);
+    return createResponse(errorResult, 500);
+  }
+}
+
+function createResponse(data, code = 200) {
+  const output = ContentService.createTextOutput(JSON.stringify(data));
+  output.setMimeType(ContentService.MimeType.JSON);
+  return output;
+}
+
+// ============================================
+// AUDIT LOGGING
+// ============================================
+
+function auditLog(action, params, result) {
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    let auditSheet = ss.getSheetByName('Audit Log');
+    
+    if (!auditSheet) {
+      // Create audit log sheet
+      auditSheet = ss.insertSheet('Audit Log');
+      auditSheet.appendRow(['Timestamp', 'Action', 'User', 'Success', 'Details']);
+      auditSheet.getRange(1, 1, 1, 5)
+        .setFontWeight('bold')
+        .setBackground('#4285f4')
+        .setFontColor('#ffffff');
+      auditSheet.setFrozenRows(1);
+      auditSheet.setColumnWidth(1, 180);
+      auditSheet.setColumnWidth(2, 200);
+      auditSheet.setColumnWidth(3, 250);
+      auditSheet.setColumnWidth(4, 80);
+      auditSheet.setColumnWidth(5, 400);
+    }
+    
+    const userEmail = Session.getActiveUser().getEmail() || 'anonymous';
+    
+    // Truncate sensitive data
+    let safeDetails = '';
+    if (result && result.error) {
+      safeDetails = result.error;
+    } else if (result && result.message) {
+      safeDetails = result.message;
+    } else if (params) {
+      const safeParams = {...params};
+      delete safeParams.apiKey;
+      safeDetails = JSON.stringify(safeParams).substring(0, 200);
+    }
+    
+    auditSheet.appendRow([
+      new Date(),
+      action || 'unknown',
+      userEmail,
+      result && result.success !== false ? '✓' : '✗',
+      safeDetails
+    ]);
+    
+  } catch (error) {
+    console.error('Audit log error: ' + error.toString());
+  }
+}
+
+// ============================================
+// GMAIL FUNCTIONS
+// ============================================
+
+function searchGmail(params) {
+  try {
+    const query = params.query || 'is:unread';
+    const maxResults = Math.min(params.maxResults || 25, 100);
+    
+    const threads = GmailApp.search(query, 0, maxResults);
+    
+    const results = threads.map(thread => {
+      const messages = thread.getMessages();
+      const lastMessage = messages[messages.length - 1];
+      
+      return {
+        threadId: thread.getId(),
+        messageCount: messages.length,
+        subject: thread.getFirstMessageSubject(),
+        from: lastMessage.getFrom(),
+        date: lastMessage.getDate().toISOString(),
+        snippet: lastMessage.getPlainBody().substring(0, 150),
+        unread: thread.isUnread()
+      };
+    });
+    
+    return {
+      success: true,
+      count: results.length,
+      threads: results
+    };
+  } catch (error) {
+    return { 
+      success: false, 
+      error: error.toString() 
+    };
+  }
+}
+
+function getEmailContent(params) {
+  try {
+    const threadId = params.threadId;
+    
+    if (!threadId) {
+      return {
+        success: false,
+        error: 'threadId is required'
+      };
+    }
+    
+    const thread = GmailApp.getThreadById(threadId);
+    
+    if (!thread) {
+      return {
+        success: false,
+        error: 'Thread not found with ID: ' + threadId
+      };
+    }
+    
+    const messages = thread.getMessages();
+    
+    const emailMessages = messages.map(message => ({
+      id: message.getId(),
+      from: message.getFrom(),
+      to: message.getTo(),
+      cc: message.getCc(),
+      subject: message.getSubject(),
+      date: message.getDate().toISOString(),
+      plainBody: message.getPlainBody(),
+      htmlBody: message.getBody(),
+      attachments: message.getAttachments().map(att => ({
+        name: att.getName(),
+        size: att.getSize(),
+        contentType: att.getContentType()
+      })),
+      isUnread: message.isUnread()
+    }));
+    
+    return {
+      success: true,
+      threadId: threadId,
+      subject: thread.getFirstMessageSubject(),
+      messageCount: messages.length,
+      labels: thread.getLabels().map(label => label.getName()),
+      isUnread: thread.isUnread(),
+      messages: emailMessages
+    };
+    
+  } catch (error) {
+    return {
+      success: false,
+      error: error.toString()
+    };
+  }
+}
+
+function sendEmail(params) {
+  try {
+    if (!params.to || !params.subject || !params.body) {
+      return {
+        success: false,
+        error: 'Missing required fields: to, subject, body'
+      };
+    }
+    
+    GmailApp.sendEmail(
+      params.to,
+      params.subject,
+      params.body
+    );
+    
+    return {
+      success: true,
+      message: 'Email sent successfully',
+      timestamp: new Date().toISOString()
+    };
+  } catch (error) {
+    return { 
+      success: false, 
+      error: error.toString() 
+    };
+  }
+}
+
+// ============================================
+// CALENDAR FUNCTIONS
+// ============================================
+
+function getMeetingsForMCP() {
+  try {
+    const calendar = CalendarApp.getCalendarById(CALENDAR_EMAIL);
+    
+    if (!calendar) {
+      return {
+        success: false,
+        error: 'Calendar not found. Check CALENDAR_EMAIL configuration.'
+      };
+    }
+    
+    const now = new Date();
+    const futureDate = new Date();
+    futureDate.setDate(futureDate.getDate() + 7);
+    
+    const events = calendar.getEvents(now, futureDate);
+    
+    const meetings = events.map(event => {
+      const guests = event.getGuestList();
+      return {
+        title: event.getTitle(),
+        startTime: event.getStartTime().toISOString(),
+        endTime: event.getEndTime().toISOString(),
+        guest: guests.length > 0 ? guests[0].getEmail() : 'No guest',
+        guestName: guests.length > 0 ? guests[0].getName() : 'Unknown',
+        description: event.getDescription() || ''
+      };
+    });
+    
+    return {
+      success: true,
+      count: meetings.length,
+      meetings: meetings
+    };
+  } catch (error) {
+    return {
+      success: false,
+      error: error.toString()
+    };
+  }
+}
